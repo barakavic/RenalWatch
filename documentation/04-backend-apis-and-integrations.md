@@ -1,31 +1,31 @@
-# 4. Backend APIs, Database, and External Integrations
+# 4. Backend APIs, Persistence, and Integrations
 
 ## FastAPI application
 
-`app/main.py` creates the FastAPI application, adds local-development CORS settings, and registers the patient, reading, alert, chatbot, and dashboard routers. It also exposes basic root and health endpoints. When running locally with the Compose port mapping, interactive API docs are commonly available at `http://localhost:8001/docs`.
+`app/main.py` initializes the FastAPI application, enables CORS middleware for `localhost` and `127.0.0.1` development origins, starts a background thread on startup to log chatbot model availability (`warm_chat_model()`), and registers five routers alongside root/health endpoints. Under the default `docker-compose.yml` port mapping, interactive Swagger UI is served at `http://localhost:8001/docs`.
 
 ## Route map
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/` | Basic API-running message |
-| `GET` | `/health` | Basic health response |
-| `POST` | `/patients/` | Create patient |
-| `GET` | `/patients/` | List patients |
-| `GET` | `/patients/{patient_id}` | Get one patient |
-| `PUT` | `/patients/{patient_id}` | Update patient |
-| `POST` | `/readings/` | Save a reading and evaluate it |
-| `GET` | `/readings/{patient_id}` | List a patient’s readings |
-| `GET` | `/readings/{patient_id}/latest` | Get newest reading |
-| `GET` | `/alerts/{patient_id}` | Get a patient’s alert history |
-| `GET` | `/chatbot/webhook` | Webhook readiness response |
-| `POST` | `/chatbot/webhook` | Receive incoming chatbot form data |
-| `GET` | `/dashboard/overview` | Dashboard overview and KPIs |
-| `GET` | `/dashboard/patients/{patient_id}` | Patient dashboard details |
-| `GET` | `/dashboard/alerts` | Dashboard alert list/counts |
-| `GET` | `/dashboard/reminders` | Dashboard reminder list/counts |
+| `GET` | `/` | Service status message |
+| `GET` | `/health` | Health check (`{"status": "ok"}`) |
+| `POST` | `/patients/` | Create a patient record (`409` on duplicate phone) |
+| `GET` | `/patients/` | List patients ordered by creation time descending |
+| `GET` | `/patients/{patient_id}` | Fetch a single patient |
+| `PUT` | `/patients/{patient_id}` | Partially update patient fields |
+| `POST` | `/readings/` | Store a BP reading, run evaluation, and trigger alerts/notifications |
+| `GET` | `/readings/{patient_id}` | List readings for a patient |
+| `GET` | `/readings/{patient_id}/latest` | Fetch the most recent reading for a patient |
+| `GET` | `/alerts/{patient_id}` | List alert history for a patient |
+| `GET` | `/chatbot/webhook` | Webhook readiness check (`{"status": "ready"}`) |
+| `POST` | `/chatbot/webhook` | Process incoming form-encoded SMS/WhatsApp chatbot messages |
+| `GET` | `/dashboard/overview` | Patient summary table and overview KPIs |
+| `GET` | `/dashboard/patients/{patient_id}` | Patient detail payload (readings, alerts, reminders, latest symptom log) |
+| `GET` | `/dashboard/alerts` | Global alerts list and severity counts |
+| `GET` | `/dashboard/reminders` | Global reminders list and delivery status counts |
 
-Check the route source and Pydantic schemas for exact request/response fields. The table describes intent and route paths, not all validation behavior.
+Request and response schemas are defined in `app/schemas/patient.py`, `app/schemas/bp_reading.py`, and `app/schemas/symptom_log.py`.
 
 ## Reading request lifecycle
 
@@ -33,44 +33,54 @@ Check the route source and Pydantic schemas for exact request/response fields. T
 sequenceDiagram
     participant Caller as Worker or API client
     participant Route as POST /readings/
-    participant Service as Alert service
+    participant Service as alert_service
     participant DB as PostgreSQL
-    participant Notify as Notification service
-    Caller->>Route: JSON BP reading
-    Route->>DB: Find patient and stage reading
-    Route->>Service: Evaluate new reading
-    Service->>DB: Load recent history
-    Service->>Service: Anomaly + severity + explanation
-    Service->>DB: Add alert when conditions match
-    Service->>Notify: Attempt configured delivery
+    participant Notify as notification_service
+    Caller->>Route: JSON BPReadingCreate
+    Route->>DB: Verify patient exists and stage reading
+    Route->>Service: evaluate_reading_for_alerts()
+    Service->>DB: Query up to 5 prior readings
+    Service->>Service: Run anomaly detection, severity rules, explanations
+    Service->>DB: Add Alert if conditions match
+    Service->>Notify: Send patient SMS and doctor SMS/email
     Route->>DB: Commit transaction
-    Route-->>Caller: Reading response
+    Route-->>Caller: 201 Created (BPReadingRead)
 ```
-
-A successful API response means the request was accepted and processed by the application. It does not prove the wearable measurement was accurate or an external message reached its recipient.
 
 ## Persistence and migrations
 
-The backend uses PostgreSQL, SQLAlchemy async sessions, and Alembic migrations. The architecture and model files cover patient, BP reading, alert, symptom log, and reminder records. The phone’s `fitPro` SQLite DB is a separate source database, not the application’s PostgreSQL DB. Pickle artifacts are separate again: they contain serialized ML objects.
+The backend uses PostgreSQL 16 with async SQLAlchemy (`postgresql+asyncpg`) and Alembic (`alembic/versions/0001_initial_tables.py`). The relational schema consists of five tables:
 
-A database migration changes table structure; it is different from saving a reading and different from training the ML model. Confirm the team’s migration procedure before changing a shared database.
+- `patients` (`id`, `name`, `phone` unique, `email`, `age`, `ckd_stage` 1–5, `created_at`)
+- `bp_readings` (`id`, `patient_id`, `systolic`, `diastolic`, `timestamp`, `source`, `anomaly_score`, `is_anomaly`, `fuzzy_severity`, `explanation`)
+- `alerts` (`id`, `patient_id`, `alert_type`, `message`, `severity`, `sent_via`, `triggered_at`, `explanation`)
+- `symptom_logs` (`id`, `patient_id`, `fatigue`, `pain_level`, `swelling`, `nausea` 1–10, `notes`, `chat_step`, `logged_at`)
+- `reminders` (`id`, `patient_id`, `reminder_type`, `message`, `scheduled_at`, `sent`)
 
-## Integrations
+The `fitPro` SQLite database is an external input source for wearable ingestion, and `ml/models/*.pkl` holds serialized scikit-learn artifacts; neither is managed by Alembic.
 
-| Integration | Purpose in repository | Configuration/verification |
+## Reminder scheduler
+
+`workers/scheduler.py` runs an async loop every 60 seconds (`POLL_INTERVAL_SECONDS`) that performs two steps:
+
+1. **Seeding (`seed_due_reminders`):** ensures each patient has daily reminders scheduled in UTC for `medication` (08:00 UTC), `bp_check` (18:00 UTC), and Monday `appointment` check-ins (09:00 UTC) when not already present.
+2. **Dispatching (`dispatch_due_reminders`):** queries unsent reminders (`sent == 0`) with `scheduled_at <= now`, delivers notifications via `send_reminder_notification()`, and marks `sent = 1`.
+
+## External integrations
+
+| Integration | Module | Behavior |
 |---|---|---|
-| ADB | Pull phone app SQLite data | Device authorization, executable, path/schema, and worker config |
-| Africa’s Talking | SMS/WhatsApp-related messaging and webhook integration | Sandbox/live account credentials and provider setup |
-| Twilio | WhatsApp sending path if configured | Account credentials and sender configuration |
-| SMTP/email relay | Email notifications | SMTP or relay settings and credentials |
-| OpenRouter | LLM requests from chatbot code when key is configured | API key and configured model identifier |
+| **ADB** | `app/integrations/zfit_adb.py` | Pulls the `fitPro` SQLite DB from a connected Android device and queries `MEASURE_BLOOD_MODEL`. |
+| **Africa's Talking** | `app/integrations/africas_talking.py` | Sends outbound SMS (`send_sms`, `send_bulk_sms`). When `WHATSAPP_PROVIDER=africastalking` and `WHATSAPP_DEMO_FALLBACK_TO_SMS=true`, `send_whatsapp_message()` routes replies over SMS with a `[WhatsApp Demo]` prefix; otherwise it logs a mock message. |
+| **Twilio** | `app/integrations/twilio_whatsapp.py` | Sends WhatsApp messages via the Twilio REST API when `WHATSAPP_PROVIDER=twilio` and Twilio credentials are configured. |
+| **Email / SMTP relay** | `app/integrations/email.py`, `scripts/email_relay.py` | Sends emails directly via SMTP (SSL on port 465 by default). On network/timeout errors (`Network is unreachable`, `timed out`, `Temporary failure`), falls back to posting JSON to `EMAIL_RELAY_URL` (`http://host.docker.internal:8800/send` with `X-Relay-Token`), allowing the host-network `email-relay` service to bypass container bridge SMTP connectivity issues. |
+| **OpenRouter** | `app/nlp/chat_engine.py` | Calls the OpenRouter chat-completions endpoint for conversational check-ins and structured symptom JSON extraction when `OPENROUTER_API_KEY` is set. |
 
-The exact provider path depends on runtime settings. Do not assume a provider is active because its dependency or integration module exists.
+### Alert notification routing
 
-## Secrets and safety
+In `app/services/notification_service.py`:
 
-- Never commit `.env` files, API keys, passwords, tokens, or real patient records.
-- Use sandbox/demo credentials and synthetic readings where possible.
-- Do not paste patient data or secrets into AI prompts or public support channels.
-- Verify whether committed `fitPro.db` files contain sensitive information before distributing or using them.
-- Keep external integrations disabled or sandboxed until their behavior has been tested safely.
+- **Patient SMS** is attempted for all alerts when `patient.phone` is present.
+- **Doctor SMS and email** (`DOCTOR_PHONE`, `DOCTOR_EMAIL`) are attempted when `alert.severity` is `"high"` or `"critical"`.
+- Placeholder credential values (`your_africas_talking_live_api_key`, `your@gmail.com`, `your_gmail_app_password`) cause the corresponding sender to skip network calls and log a skip message.
+- Keep `.env` files, API keys, SMTP passwords, and real patient identifiers out of version control, and use sandbox credentials for non-production testing.

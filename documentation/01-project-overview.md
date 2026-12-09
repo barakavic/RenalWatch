@@ -1,57 +1,63 @@
-# 1. RenalWatch: Project Overview and Architecture
+# 1. Project Overview and Architecture
 
-## What is RenalWatch?
+## Overview
 
-RenalWatch is a prototype for monitoring blood-pressure readings and supporting follow-up for people with chronic kidney disease (CKD). The repository combines a web dashboard, a Python API, a database, a smartwatch-data ingestion path, blood-pressure analysis, alerts, and a symptom-check-in chatbot.
+RenalWatch is a prototype remote-monitoring platform for chronic kidney disease (CKD) care. It brings together:
 
-The project idea, in brief: collect readings and symptom reports, organize them, highlight patterns that may need attention, and make the information easier for a care team to review.
+- **Wearable and manual blood-pressure (BP) ingestion** via an Android Debug Bridge (ADB) worker and a REST API.
+- **Automated reading evaluation** combining engineered time-series features, an Isolation Forest model, spike/trend rules, and threshold-based severity classification.
+- **Alerting and scheduled reminders** delivered over SMS, WhatsApp, and email.
+- **A symptom check-in chatbot** that records patient-reported fatigue, pain, swelling, and nausea through an LLM-backed flow or a rule-based fallback.
+- **A web dashboard** for reviewing patient status, BP trends, alerts, symptom logs, and reminder schedules.
 
-**RenalWatch does not diagnose.** Its classifications, alerts, and generated text are experimental outputs and must not be used as medical advice or to make clinical decisions.
+> **Prototype notice:** RenalWatch does not diagnose medical conditions. Its classifications, anomaly flags, alerts, and generated summaries are experimental software outputs and must not be used as medical advice or to guide clinical care.
 
 ## Repository map
 
 | Path | Role |
 |---|---|
-| `app/` | FastAPI backend, database models, API routes, services, integrations, ML and chatbot code |
-| `frontend/` | React/Vite web interface |
-| `workers/` | Background processes, including the ADB smartwatch-data worker and scheduler |
-| `ml/models/` | Serialized ML artifacts used by anomaly detection |
-| `ml/training/` | Model-training area; verify the exact current script and data before retraining |
-| `alembic/` | Database migration files |
-| `docker-compose.yml` | Local service definitions |
-| `requirements.txt` | Python dependencies |
-| `RenalWatch_Architecture.md` | Broader architecture/build notes; some sections may describe intended or older behavior |
+| `app/` | FastAPI application, SQLAlchemy models, Pydantic schemas, routes, services, ML pipeline, NLP chatbot engine, and provider integrations |
+| `frontend/` | React + Vite + Tailwind CSS web dashboard |
+| `workers/` | Standalone background loops: `adb_worker.py` (wearable DB polling) and `scheduler.py` (reminder seeding and dispatch) |
+| `ml/models/` | Pre-trained serialized artifacts (`isolation_forest.pkl`, `bp_scaler.pkl`, `feature_names.pkl`) |
+| `ml/training/` | Reserved for model training code (currently contains no training scripts in the repository) |
+| `alembic/` | Alembic database migration environment and initial schema revision |
+| `scripts/` | Utility scripts (`email_relay.py` for host SMTP relaying and `fitpro_sync.py` for standalone ADB pulling) |
+| `docker-compose.yml` | Local container definitions for PostgreSQL, API, email relay, ngrok, and optional workers |
+| `requirements.txt` | Python package dependencies |
+| `documentation/` | Modular technical docs and [RenalWatch_Architecture.md](RenalWatch_Architecture.md) |
 
 ## Architecture layers
 
 ```mermaid
 flowchart TB
     subgraph Inputs["1. Data sources"]
-        Watch["ZFit / fitPro watch"]
-        Phone["Android phone and fitPro app"]
-        Manual["Manual/API-submitted readings"]
-        Patient["Patient symptom messages"]
+        Watch["ZFit / fitPro smartwatch"]
+        Phone["Android phone + fitPro app"]
+        Manual["API clients / manual readings"]
+        Patient["Patient SMS / WhatsApp messages"]
     end
     subgraph Ingestion["2. Ingestion"]
         ADB["ADB worker"]
-        ReadingAPI["FastAPI readings API"]
-        Webhook["FastAPI chatbot webhook"]
+        ReadingAPI["FastAPI POST /readings/"]
+        Webhook["FastAPI POST /chatbot/webhook"]
     end
     subgraph Logic["3. Application and analysis"]
         Features["Feature engineering"]
         IF["Isolation Forest + spike rules"]
-        BP["Rule/fuzzy BP classification"]
-        Chat["Chatbot + OpenRouter client"]
+        BP["Severity classification rules"]
+        Chat["Chatbot service + OpenRouter client"]
         Alert["Alert and notification services"]
+        Scheduler["Reminder scheduler worker"]
     end
     subgraph Storage["4. Persistence and artifacts"]
-        SQLite[("fitPro SQLite database")]
+        SQLite[("fitPro SQLite DB")]
         Postgres[("PostgreSQL")]
-        Artifacts["Pickle model artifacts"]
+        Artifacts["Serialized ML artifacts (.pkl)"]
     end
     subgraph Output["5. Outputs"]
         UI["React dashboard"]
-        Messages["SMS / WhatsApp / email"]
+        Messages["SMS / WhatsApp / Email"]
     end
     Watch --> Phone --> SQLite --> ADB --> ReadingAPI
     Manual --> ReadingAPI
@@ -64,17 +70,18 @@ flowchart TB
     Alert --> Messages
     Artifacts --> IF
     Postgres --> UI
+    Postgres --> Scheduler --> Messages
     Patient --> Webhook --> Chat --> Postgres
     Chat --> Messages
 ```
 
 ### Layer responsibilities
 
-1. **Data sources:** The wearable path begins when the watch synchronizes with its Android phone app. The API can also receive readings from another source. Incoming symptom messages are a separate stream.
-2. **Ingestion:** The ADB worker reads the phone app's local SQLite database. FastAPI routes accept readings and webhook messages.
-3. **Application and analysis:** Backend services validate and persist input, calculate reading analysis, determine whether alerts should be created, and handle chatbot turns.
-4. **Persistence:** PostgreSQL stores application records. The phone's SQLite DB is a separate input source. Pickle files hold serialized Python ML objects, not patient records.
-5. **Outputs:** The dashboard reads API data; notification services may send messages through configured providers.
+1. **Data sources:** Wearable measurements sync from the watch to the Android companion app (`fitPro`), which writes them to a local SQLite database. Readings can also be posted directly to the API, while patient check-ins arrive via messaging webhooks.
+2. **Ingestion:** `workers/adb_worker.py` pulls the companion SQLite database via ADB and posts new BP rows to `POST /readings/`. `POST /chatbot/webhook` accepts form-encoded webhook payloads from messaging providers.
+3. **Application and analysis:** Backend services persist records, compute reading features and anomaly/severity outputs, evaluate alert rules, manage chatbot sessions, and seed/dispatch scheduled reminders.
+4. **Persistence and artifacts:** PostgreSQL stores `patients`, `bp_readings`, `alerts`, `symptom_logs`, and `reminders`. The phone's `fitPro` SQLite file serves solely as an upstream wearable input source, and `ml/models/*.pkl` stores serialized scikit-learn objects.
+5. **Outputs:** The React dashboard queries `/dashboard/*` endpoints, and notification services dispatch alerts, reminders, and clinician symptom summaries via configured providers.
 
 ## Blood-pressure reading flow
 
@@ -82,33 +89,22 @@ flowchart TB
 sequenceDiagram
     participant Watch as Watch / phone app
     participant Worker as ADB worker
-    participant API as FastAPI /readings/
+    participant API as FastAPI POST /readings/
     participant DB as PostgreSQL
-    participant Analysis as Analysis and alert service
-    participant Provider as Notification provider
+    participant Analysis as Alert and ML services
+    participant Provider as Notification service
     participant UI as Dashboard
-    Watch->>Worker: Measurement is synced to phone app
-    Worker->>Worker: Pull/read latest SQLite row
-    Worker->>API: POST patient, BP, timestamp, source
-    API->>DB: Save reading
-    API->>Analysis: Evaluate using recent history
-    Analysis->>Analysis: Features, anomaly, severity, explanation
-    Analysis->>DB: Save results and optional alert
-    Analysis->>Provider: Attempt notification if triggered
-    UI->>API: Request dashboard data
-    API->>DB: Read patients and related records
-    DB-->>API: Stored data
+    Watch->>Worker: Measurement synced to phone SQLite DB
+    Worker->>Worker: Pull DB and read latest row
+    Worker->>API: POST patient_id, systolic, diastolic, timestamp, source
+    API->>DB: Stage BPReading record
+    API->>Analysis: Evaluate with up to 5 prior readings
+    Analysis->>Analysis: Compute features, anomaly score, severity, explanations
+    Analysis->>DB: Update reading and create Alert if triggered
+    Analysis->>Provider: Dispatch SMS / email notifications if configured
+    API-->>Worker: 201 Created (BPReadingRead)
+    UI->>API: GET /dashboard/overview or /dashboard/patients/{id}
+    API->>DB: Query patient, readings, alerts, reminders, symptoms
+    DB-->>API: Persisted records
     API-->>UI: JSON response
 ```
-
-## Implemented code versus working feature
-
-Use these labels in team discussions:
-
-- **Implemented in code:** relevant route, service, worker, or UI component exists.
-- **Demo-tested:** a team member has run it successfully in the intended environment.
-- **In progress:** code exists but integration or testing is incomplete.
-- **Planned:** described as a goal but not verified in the code or demo.
-- **Not tested:** no one has validated it in the current setup.
-
-The existence of a component does not prove that the complete device-to-dashboard or message-delivery path works. Confirm the live demo flow with the team.

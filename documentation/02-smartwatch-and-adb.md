@@ -1,43 +1,41 @@
 # 2. Smartwatch Data and ADB
 
-## What ADB means
+## Overview
 
-ADB is the **Android Debug Bridge**, a developer tool that lets a computer communicate with an Android device. RenalWatch uses the `adb` command to copy the smartwatch companion app's database from the connected Android phone to a local file the worker can read.
+RenalWatch ingests smartwatch blood-pressure measurements through the **Android Debug Bridge (ADB)** rather than reading directly over Bluetooth. The companion Android app (`fitPro`) syncs measurements from the watch into an on-device SQLite database, which RenalWatch copies locally and polls for new rows:
 
-ADB does not read data directly from the watch over Bluetooth. The intended chain is:
-
-1. The watch records a measurement.
-2. The watch synchronizes with its Android companion app.
-3. The phone app stores the measurement in a SQLite database.
-4. The RenalWatch worker pulls a copy of that database using ADB.
-5. The worker reads the newest row and sends it to the RenalWatch API.
+1. The watch records a blood-pressure measurement and syncs it to the Android `fitPro` app.
+2. The app stores the entry in its SQLite database on the phone.
+3. `adb pull` copies that SQLite file to the worker host or container.
+4. The worker queries the newest row and submits it to `POST /readings/`.
 
 ```mermaid
 sequenceDiagram
     participant Watch
     participant App as Android fitPro app
-    participant PhoneDB as SQLite DB on phone
-    participant Worker as RenalWatch ADB worker
+    participant PhoneDB as Phone SQLite DB
+    participant Worker as ADB worker
     participant Local as Local SQLite copy
-    participant API as FastAPI
+    participant API as FastAPI /readings/
     Watch->>App: Synchronize measurement
-    App->>PhoneDB: Save measurement row
-    Worker->>PhoneDB: adb pull remote database file
-    PhoneDB-->>Local: Copy database to worker environment
-    Worker->>Local: Query newest MEASURE_BLOOD_MODEL row
-    Worker->>API: POST new reading to /readings/
+    App->>PhoneDB: Insert measurement row
+    Worker->>PhoneDB: adb pull remote path
+    PhoneDB-->>Local: Copy database locally
+    Worker->>Local: Query latest MEASURE_BLOOD_MODEL row
+    Worker->>API: POST reading payload (source: "wearable")
 ```
 
-## Code path
+## Implementation files
 
-- `app/integrations/zfit_adb.py` contains `pull_db()` and `get_latest_bp()`.
-- `workers/adb_worker.py` runs the polling loop, tracks the last-seen row ID, converts the timestamp, and posts a new row to the API.
-- `app/core/config.py` defines settings including remote/local database paths, polling interval, pull enablement, target patient ID, and API URL.
-- `docker-compose.yml` defines an optional `adb-worker` service under the `workers` profile.
+- `app/integrations/zfit_adb.py` — provides `pull_db()` (runs `adb pull` with a 10-second timeout) and `get_latest_bp()` (queries the local SQLite file).
+- `workers/adb_worker.py` — runs the polling loop, tracks `last_seen_id`, converts millisecond timestamps to UTC ISO-8601 strings, and posts new rows to the API.
+- `scripts/fitpro_sync.py` — standalone sync script that pulls the remote SQLite file to a temporary path and atomically replaces the local file on a fixed interval.
+- `app/core/config.py` — defines default settings for ADB paths, polling intervals, API URL, and target patient ID.
+- `docker-compose.yml` — defines the `adb-worker` service under the `workers` Compose profile.
 
-## What the current code reads
+## Database query and payload mapping
 
-The checked-in integration queries:
+`get_latest_bp()` executes the following SQLite query against `FITPRO_LOCAL_PATH`:
 
 ```sql
 SELECT _id, DATE, H_BLOOD, L_BLOOD
@@ -46,33 +44,44 @@ ORDER BY _id DESC
 LIMIT 1
 ```
 
-The worker interprets the returned values as row ID, timestamp in milliseconds, systolic value, and diastolic value. It converts the timestamp to UTC and sends a JSON reading with `source: "wearable"`.
+The worker unpacks the row as `(_id, timestamp_ms, systolic, diastolic)`, converts `timestamp_ms / 1000.0` to a timezone-aware UTC `datetime`, and sends:
 
-**Documentation discrepancy:** `RenalWatch_Architecture.md` contains an older column description using different column names. The current source uses `H_BLOOD` and `L_BLOOD`; validate those names against the actual phone database before relying on live ingestion.
+```json
+{
+  "patient_id": 1,
+  "systolic": 140,
+  "diastolic": 90,
+  "timestamp": "2026-03-28T12:00:00+00:00",
+  "source": "wearable"
+}
+```
 
-## Worker behavior
+## Worker polling behavior
 
-The worker loops at the configured interval (default 30 seconds in the settings). If ADB pulling is enabled, it tries to refresh the local DB. It queries the latest measurement and compares its `_id` with the last successfully posted ID. If the ID is new, the worker sends the reading to the API. It records that ID as seen only after the API returns HTTP 200 or 201.
+- On each iteration (default `ADB_POLL_INTERVAL=30` seconds), if `ADB_PULL_ENABLED` is truthy (`1`, `true`, `yes`, `on`), the worker calls `pull_db()`.
+- It reads the latest row via `get_latest_bp()` and compares `_id` against `last_seen_id`.
+- When `_id != last_seen_id`, it sends `POST` to `RENALWATCH_API_URL` with a 10-second HTTP timeout.
+- `last_seen_id` is updated only when the API returns HTTP `200` or `201`.
+- Because `last_seen_id` is held in memory, restarting the worker causes the most recent `_id` to be re-submitted once if the local database is still present.
 
-A successful worker start does not prove ADB access works. The device must be reachable, USB debugging/developer setup must be correct, the `adb` executable must be available to the process, and the phone app path and database schema must match.
+## Configuration reference
 
-## Configuration and demo safety
+Settings are loaded from environment variables / `.env` via `app/core/config.py` and `os.getenv` in `workers/adb_worker.py`:
 
-Relevant settings include `ADB_PULL_ENABLED`, `ADB_POLL_INTERVAL`, `WEARABLE_PATIENT_ID`, `RENALWATCH_API_URL`, `FITPRO_REMOTE_PATH`, and `FITPRO_LOCAL_PATH` (environment-variable names should be checked against the settings loader/configuration before use).
+| Variable | Default | Description |
+|---|---|---|
+| `ADB_PULL_ENABLED` | `True` | Enables `adb pull` before reading the local SQLite file |
+| `ADB_POLL_INTERVAL` | `30` | Polling interval in seconds for `workers/adb_worker.py` |
+| `WEARABLE_PATIENT_ID` | `1` | Target `patient_id` attached to ingested wearable readings |
+| `RENALWATCH_API_URL` | `http://api:8000/readings/` | Readings endpoint URL used by the worker |
+| `FITPRO_REMOTE_PATH` | `/sdcard/Android/data/com.legend.simsonlab.app.android/db/fitPro` | Source SQLite database path on the Android device |
+| `FITPRO_LOCAL_PATH` | `fitPro.db` | Destination SQLite path on the local filesystem |
+| `FITPRO_SYNC_INTERVAL` | `10` | Polling interval in seconds for `scripts/fitpro_sync.py` |
 
-Before running the worker:
+## Troubleshooting
 
-- Confirm the connected phone is the intended test device.
-- Confirm `WEARABLE_PATIENT_ID` maps to the synthetic/demo patient, not another person.
-- Confirm the DB file contains no data that must not be copied or shared.
-- Use synthetic or explicitly approved readings for demos.
-- Do not upload a live phone database or its contents into an AI tool or public issue.
-
-## Troubleshooting checklist
-
-- **No local DB file:** check `FITPRO_LOCAL_PATH`, whether ADB pull is enabled, and worker logs.
-- **ADB command fails:** check device authorization/connectivity and that ADB exists in the worker environment.
-- **SQLite query fails:** check the DB path, table name, and actual column names.
-- **Reading repeats or is missing:** inspect newest `_id`, poll interval, API URL, and API response code.
-- **Reading attaches to wrong patient:** inspect `WEARABLE_PATIENT_ID` before starting the worker.
-- **API connection error:** confirm API container is healthy and use the correct in-network URL for the worker.
+- **Local database not found:** Confirm `FITPRO_LOCAL_PATH` exists or that `ADB_PULL_ENABLED=true` and `adb pull` succeeds.
+- **ADB pull fails:** Verify USB debugging is enabled, the device is authorized (`adb devices`), and `adb` is reachable from the worker environment (inside the `adb-worker` container, USB/ADB device access requires appropriate host device mapping or an ADB server connection).
+- **SQLite query error:** Confirm the pulled file is a valid SQLite database containing `MEASURE_BLOOD_MODEL` with columns `_id`, `DATE`, `H_BLOOD`, and `L_BLOOD`.
+- **API connection error:** Ensure the `api` service is running and `RENALWATCH_API_URL` matches the network context (`http://api:8000/readings/` inside Docker Compose, `http://localhost:8001/readings/` from the host).
+- **Wrong target patient:** Verify `WEARABLE_PATIENT_ID` matches an existing row in the `patients` table before starting the worker.

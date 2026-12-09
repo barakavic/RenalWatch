@@ -1,99 +1,111 @@
-# 3. Blood-Pressure Analysis: Isolation Forest, Pickle Artifacts, and Fuzzy Rules
+# 3. Blood-Pressure Analysis
 
-## Analysis at a glance
+## Pipeline overview
 
-When `POST /readings/` receives a reading, `app/api/routes/readings.py` saves it in the database session and calls `evaluate_reading_for_alerts()` in `app/services/alert_service.py`. The service loads up to five recent readings for that patient and invokes two separate analysis paths:
+When `POST /readings/` receives a blood-pressure measurement, `app/api/routes/readings.py` stages the record in the database session and calls `evaluate_reading_for_alerts()` in `app/services/alert_service.py`. The service loads up to five prior readings for the patient (ordered by `timestamp DESC, id DESC`) and runs two evaluation branches:
 
-- **Anomaly detection:** engineered features go into a trained Isolation Forest and explicit spike/trend rules.
-- **BP severity classification:** `classify_bp()` applies threshold/rule logic and returns a label plus membership scores.
+1. **Anomaly detection (`app/ml/anomaly.py`):** computes engineered features, runs a pre-trained Isolation Forest model, and evaluates explicit spike/trend rules.
+2. **Severity classification (`app/ml/rules.py`):** computes a rule/fuzzy severity label and per-category membership scores.
 
-The alert service combines these outputs, builds explanatory text, updates reading fields, and may create an alert and attempt notification delivery.
+`alert_service.py` combines both outputs to set the effective anomaly state, generate template-based explanations, update the `BPReading` record, create an `Alert` row when severity or spike conditions are met, and dispatch notifications.
 
 ```mermaid
 flowchart LR
-    R["New BP reading"] --> H["Load up to 5 previous readings"]
-    H --> F["Engineer features"]
-    F --> IF["Isolation Forest"]
+    R["New BP reading"] --> H["Load up to 5 prior readings"]
+    H --> F["Engineer 8 features"]
+    F --> IF["Isolation Forest (.pkl)"]
     F --> Spike["Explicit spike rules"]
-    R --> BP["BP severity rules"]
-    IF --> Combine["Alert service combines results"]
+    R --> BP["Rule/fuzzy severity classifier"]
+    IF --> Combine["Alert service combines outputs"]
     Spike --> Combine
     BP --> Combine
-    Combine --> Explain["Build explanation text"]
-    Explain --> Save["Store analysis on reading"]
-    Combine -->|threshold met| Alert["Create alert"]
-    Alert --> Notify["Attempt configured notification"]
+    Combine --> Explain["Build explanations"]
+    Explain --> Save["Update BPReading fields"]
+    Combine -->|stage2, stage3, or severe spike| Alert["Create Alert and notify"]
 ```
 
-## Isolation Forest explained simply
+## Feature engineering
 
-Isolation Forest is an **unsupervised anomaly-detection algorithm**. It learns patterns from example data without requiring every example to be labelled as “normal” or “abnormal.” The intuition is that unusual points can often be separated from other points using fewer random splits.
+`engineer_features()` in `app/ml/features.py` builds the feature dictionary from the incoming reading and recent systolic history:
 
-In this code:
-
-- The model receives a feature vector after scaling.
-- `model.predict(...) == -1` means the model flags the row as an anomaly; `1` means normal.
-- `model.decision_function(...)` supplies a score. The source comments say more negative means more anomalous.
-- A model flag is not a diagnosis and is not, on its own, proof that a reading is dangerous.
-
-The service adds explicit trend/spike checks because an unusual value detector and a changing trend are different things. The alert service also applies a further condition before setting the effective anomaly state: explicit spike flags count; an Isolation Forest-only flag is retained as effective when BP severity is `stage2` or `stage3`.
-
-## Features sent to the model
-
-`app/ml/features.py` calculates these values using the current reading and recent history:
-
-| Feature | Meaning in code |
+| Feature | Definition |
 |---|---|
-| `systolic` | Current systolic reading |
-| `diastolic` | Current diastolic reading |
-| `pulse_pressure` | Systolic minus diastolic |
-| `map` | Diastolic plus one third of pulse pressure |
-| `rolling_mean_5` | Mean of available recent systolic values, up to five |
-| `rolling_std_5` | Standard deviation of those recent systolic values |
-| `delta_1` | Current systolic minus newest historical systolic, when available |
-| `delta_3` | Current systolic minus the value three positions back, when available |
+| `systolic` | Current systolic value |
+| `diastolic` | Current diastolic value |
+| `pulse_pressure` | `systolic - diastolic` |
+| `map` | Mean arterial pressure estimate: `diastolic + (pulse_pressure / 3)` |
+| `rolling_mean_5` | Mean of up to 5 recent historical systolic readings (defaults to current `systolic` if history is empty) |
+| `rolling_std_5` | Population standard deviation (`np.std`) of up to 5 recent systolic readings (`0.0` when fewer than 2 historical readings exist) |
+| `delta_1` | `systolic - history_sys[0]` (`0.0` if no history) |
+| `delta_3` | `systolic - history_sys[2]` (`0.0` if fewer than 3 prior readings) |
 
-If fewer than five history rows exist, the feature function marks a cold start. The detector skips its spike-rule checks in cold start and adds a note that historical context is limited. The `cold_start` marker is not itself included in the feature vector supplied to the model.
+When `len(history) < 5`, `engineer_features()` sets `cold_start = True`. This flag is removed before constructing the model input vector; during cold start, spike-rule checks are skipped because deltas and rolling statistics have limited historical context.
 
-Feature names and order matter. The runtime loads `feature_names.pkl` and builds the input vector in that exact order. Changing feature logic/order without retraining and regenerating compatible artifacts can make predictions invalid or break inference.
+At inference time, `run_isolation_forest()` constructs the feature vector in the exact column order stored in `ml/models/feature_names.pkl`, transforms it with `bp_scaler.pkl`, and runs `isolation_forest.pkl`.
 
-## What is a `.pkl` file?
+## Isolation Forest and serialized artifacts
 
-`.pkl` is a common extension for a Python **pickle** file. Pickle serializes Python objects into a binary file so Python can load them again later. It is not a source-code file, a readable report, or the live database.
+`app/ml/anomaly.py` loads three `joblib`-serialized `.pkl` artifacts from `ml/models/` at import time:
 
-The current anomaly module loads these files at import time:
-
-| Artifact | Current role |
+| Artifact | Purpose |
 |---|---|
-| `ml/models/isolation_forest.pkl` | Trained Isolation Forest object |
-| `ml/models/bp_scaler.pkl` | Feature scaler applied before prediction |
-| `ml/models/feature_names.pkl` | Feature names and expected input order |
+| `ml/models/isolation_forest.pkl` | Trained scikit-learn Isolation Forest model |
+| `ml/models/bp_scaler.pkl` | Feature scaler applied before model inference |
+| `ml/models/feature_names.pkl` | Ordered list of feature names expected by the scaler and model |
 
-**Security warning:** pickle loading can execute code. Load only artifacts from a trusted source; do not treat an unknown pickle as a harmless data file.
+- `model.predict(X_scaled)[0] == -1` indicates an Isolation Forest anomaly (`1` indicates normal).
+- `model.decision_function(X_scaled)[0]` returns the anomaly score (more negative values indicate stronger anomaly signals).
 
-**Reproducibility:** To explain or reproduce these artifacts, document the training script, dataset provenance, feature schema/order, library versions, training date, and evaluation results. The presence of model files alone does not demonstrate accuracy. Confirm the exact checked-in training script and data before attempting to regenerate them.
+### Technical notes
 
-## Explicit spike/trend checks
+- **Dependencies and artifacts:** `requirements.txt` pins `scikit-learn==1.6.1`. Because `ml/training/` currently contains no training scripts in the repository, modifying feature definitions or upgrading scikit-learn requires regenerating compatible `.pkl` artifacts.
+- **Deserialization safety:** `joblib.load()` uses Python's pickle protocol, which can execute arbitrary code on load. Only load `.pkl` artifacts from trusted sources.
 
-The current `app/ml/anomaly.py` has hand-written rules in addition to the model:
+## Explicit spike and trend rules
 
-- `delta_1 >= 20` → sudden systolic rise flag.
-- `delta_1 <= -25` → sudden systolic drop flag.
-- `delta_3 >= 40` → progressive rise flag.
-- `rolling_std_5 >= 15` → unstable pattern flag.
+When `cold_start` is `False`, `spike_detector()` in `app/ml/anomaly.py` checks four threshold rules:
 
-These are code thresholds, not medical recommendations. The source skips these checks during cold start because there may not be enough history to calculate reliable changes.
+| Condition | Flag | Meaning |
+|---|---|---|
+| `delta_1 >= 20` | `sudden_spike` | Single-reading systolic rise of at least 20 mmHg |
+| `delta_1 <= -25` | `sudden_drop` | Single-reading systolic drop of at least 25 mmHg |
+| `delta_3 >= 40` | `progressive_rise` | Systolic rise of at least 40 mmHg over 3 prior readings |
+| `rolling_std_5 >= 15` | `unstable_bp` | Rolling 5-reading systolic standard deviation of at least 15 mmHg |
 
-## Fuzzy logic / rule-based classification
+### Effective anomaly filtering
 
-“Fuzzy logic” is a family of techniques for representing gradual membership in categories instead of treating every boundary as perfectly sharp. RenalWatch’s `app/ml/rules.py` returns a severity label and a `membership` map. The implementation is a compact rule/threshold classifier with interpolated membership scores in some ranges; it is separate from the trained Isolation Forest and does not load a model file.
+In `app/services/alert_service.py`, `detect()`'s raw Isolation Forest flag is gated by severity before persisting `BPReading.is_anomaly`:
 
-The current labels in code are `normal`, `elevated`, `stage1`, `stage2`, and `stage3`. Current code sets `stage3` when systolic is at least 180 **or** diastolic is at least 110. It uses additional systolic/diastolic thresholds for other labels.
+```python
+effective_is_anomaly = bool(spike_detected or (if_flagged and severe_bp))
+```
 
-**Existing-document mismatch:** the older architecture file uses different terminology and thresholds (including “crisis”). The source code is the reference for current implementation, but the team should agree on intended rules and obtain appropriate clinical review before using or describing these thresholds as clinically valid.
+where `severe_bp` is `True` when `classify_bp()` returns `stage2` or `stage3`. Milder readings (`normal`, `elevated`, `stage1`) are only marked anomalous when an explicit spike/trend rule triggers.
 
-## Explanations, alerts, and limitations
+## Severity classification rules
 
-`app/ml/explain.py` creates summary, doctor-facing, and patient-facing text from anomaly and rule outputs. These are templates and rule-based explanations; they do not prove clinical validity or explain a model in the formal ML explainability sense.
+`classify_bp()` in `app/ml/rules.py` assigns a severity label and membership scores in `[0.0, 1.0]` across five categories:
 
-Before real-world use, qualified reviewers should assess the training data, thresholds, missing-history behavior, false positives/negatives, presentation wording, privacy safeguards, and how users could misinterpret the output. RenalWatch is a prototype, not a diagnostic or treatment system.
+| Severity | Systolic / diastolic condition | Membership calculation |
+|---|---|---|
+| `stage3` | `systolic >= 180` or `diastolic >= 110` | `1.0` |
+| `stage2` | Not `stage3`, and (`systolic >= 160` or `diastolic >= 100`) | `max(rising(sys, 160..180), rising(dia, 100..110), 0.6)` |
+| `stage1` | Not higher, and (`140 <= systolic <= 159` or `90 <= diastolic <= 99`) | `max(rising(sys, 140..160), rising(dia, 90..100), 0.6)` |
+| `elevated` | Not higher, and (`131 <= systolic <= 139` or `81 <= diastolic <= 89`) | `1.0` |
+| `normal` | `systolic <= 130` and `diastolic <= 80` | `1.0` |
+
+## Alert creation and explanations
+
+`evaluate_reading_for_alerts()` creates an `Alert` record when any of the following conditions match (checked in priority order):
+
+| Condition | `alert_type` | `severity` |
+|---|---|---|
+| `fuzzy_severity == "stage3"` or `systolic >= 180` or `diastolic >= 110` | `stage3` | `critical` |
+| `is_anomaly == 1` and `fuzzy_severity in {"stage2", "stage3"}` | `spike` | `high` |
+| `fuzzy_severity == "stage2"` or `systolic >= 160` or `diastolic >= 100` | `stage2` | `high` |
+
+`build_explanations()` in `app/ml/explain.py` and the formatters in `app/nlp/formatter.py` assemble template-based text from the anomaly reasons, severity label, and membership scores:
+
+- `summary` is stored on `BPReading.explanation`.
+- `doctor_explanation` is stored on `Alert.explanation` and included in email alerts.
+- `patient_explanation` and `dashboard_summary` are returned in the explanation dictionary.

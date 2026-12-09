@@ -2,53 +2,71 @@
 
 ## Incoming message path
 
-The chatbot route is `POST /chatbot/webhook`. The handler expects form-encoded data, extracts a sender and message from common provider field names, strips a `whatsapp:` prefix if present, and calls `process_whatsapp_message()`.
+The chatbot webhook is exposed at `POST /chatbot/webhook` (`app/api/routes/chatbot.py`), with `GET /chatbot/webhook` returning `{"status": "ready"}`. The `POST` handler parses `application/x-www-form-urlencoded` payloads and checks common provider field names:
 
-The service normalizes the phone number and looks for a matching patient. If no patient is found, it sends a registration message. For a registered patient, it chooses a model-backed flow when an OpenRouter API key is configured; otherwise it runs a fixed-step check-in.
+- **Sender:** `From`, `from`, `WaId`, `phoneNumber`, `phone`, or `sender`
+- **Message body:** `Body`, `text`, `body`, or `message`
+
+After stripping any `whatsapp:` prefix, `process_whatsapp_message()` in `app/services/chatbot_service.py` normalizes the phone number (`0xxxxxxxxx` and `254...` are normalized to `+254...`) and matches it against registered patients in PostgreSQL. Unregistered numbers receive a rejection reply.
+
+For registered patients, routing depends on `is_model_available()`:
+
+- If `OPENROUTER_API_KEY` is configured, messages are routed to `_process_model_message()`.
+- Otherwise, messages are handled by the fixed-step state machine in `process_whatsapp_message()`.
 
 ```mermaid
 flowchart TD
-    In["Provider webhook message"] --> Route["POST /chatbot/webhook"]
-    Route --> Normalize["Normalize sender and find patient"]
-    Normalize -->|No patient| Unknown["Send not-registered response"]
-    Normalize -->|Patient found| Key{"OpenRouter API key present?"}
-    Key -->|Yes| Model["Generate follow-up via OpenRouter"]
-    Model --> Extract["Extract ratings and notes as JSON"]
-    Extract -->|Request/parse issue| Heuristic["Local heuristic fallback"]
+    In["Provider webhook POST"] --> Route["POST /chatbot/webhook"]
+    Route --> Normalize["Normalize phone and look up patient"]
+    Normalize -->|Not found| Unknown["Reply: number not registered"]
+    Normalize -->|Found| Key{"OPENROUTER_API_KEY set?"}
+    Key -->|Yes| Model["Call OpenRouter for conversational reply"]
+    Model --> Extract["Call OpenRouter for JSON symptom extraction"]
+    Extract -->|API or JSON error| Heuristic["Local heuristic fallback"]
     Key -->|No| Steps["Fixed-step check-in state machine"]
-    Heuristic --> Validate["Validate ratings 1–10"]
+    Heuristic --> Validate["Coerce ratings 1-10"]
     Steps --> Validate
-    Validate --> Save["Save symptom log"]
-    Save -->|Complete or escalation flag| Doctor["Notify doctor through configured service"]
-    Save --> Reply["Send chatbot response"]
+    Validate --> Save["Update SymptomLog in PostgreSQL"]
+    Save -->|Complete or emergency signal| Doctor["Notify doctor via SMS / email"]
+    Save --> Reply["Send reply via configured WhatsApp provider"]
 ```
 
-## What symptoms does it collect?
+## Collected symptom fields
 
-The code handles fatigue, pain, leg/ankle swelling, nausea, and optional free-text notes. Ratings are validated as integers from 1 to 10 before being applied to the symptom record.
+The chatbot populates a `SymptomLog` record (`app/models/symptom_log.py`):
 
-The fixed-step flow stores progress in `SymptomLog.chat_step`. The model flow uses a per-phone conversation history held in an in-process Python dictionary, then persists extracted symptom values and notes in the database.
+- `fatigue` (integer 1–10)
+- `pain_level` (integer 1–10)
+- `swelling` (integer 1–10, leg/ankle swelling)
+- `nausea` (integer 1–10)
+- `notes` (free-text summary or patient note)
+- `chat_step` (tracks state-machine progress or `"model"` / `"done"`)
 
-## OpenRouter and the Liquid question
+All numeric ratings are coerced and bounded to `1..10` before saving.
 
-OpenRouter is an API service used by the chatbot code to send chat-completion requests to a configured model. `app/nlp/chat_engine.py` posts to the OpenRouter chat completions endpoint. The model identifier is obtained from application settings.
+## OpenRouter configuration and flow
 
-The checked-in default in `app/core/config.py` is `meta-llama/llama-3.1-8b-instruct:free`. I did **not** find a Liquid/LFM model identifier in the source files inspected. Therefore, the checked code supports an OpenRouter-configured model, but it does not prove that the hackathon deployment used Liquid.
+`app/nlp/chat_engine.py` uses `httpx.post` to call `https://openrouter.ai/api/v1/chat/completions` with the configured `settings.openrouter_model` (default: `meta-llama/llama-3.1-8b-instruct:free`), `max_tokens=200`, and `temperature=0.5`.
 
-If the team used Liquid through OpenRouter in a demo, verify the exact model ID in the deployment configuration or `.env` and document it as the demo setting. “Free” availability, limits, and terms can change. Keep the OpenRouter key secret. Do not send real patient data to an external model without an explicit privacy/security review.
+> **Configuration note:** `app/core/config.py` defines `openrouter_base_url` (`https://openrouter.ai/api/v1`) as well as `chatbot_model_enabled`, `chatbot_model_name`, and `chatbot_model_max_tokens`, while `app/nlp/chat_engine.py` currently posts directly to `https://openrouter.ai/api/v1/chat/completions` using `openrouter_api_key` and `openrouter_model`.
 
-## Model-backed versus fallback behavior
+For each patient message in model mode:
 
-When an OpenRouter key is present, the code asks the model to converse and then makes a second model call asking it to extract structured symptom values. The code strips markdown fences, parses JSON, and validates ratings. If the API call or extraction fails, the code uses local heuristic extraction and a rule-based next question.
+1. Conversation turns are stored per phone number in the in-memory `_SESSIONS` dictionary.
+2. `_call_openrouter()` generates an empathetic single-question reply using `CHAT_PROMPT`.
+3. `extract_values()` makes a second OpenRouter call using `EXTRACT_PROMPT` to extract `fatigue`, `pain_level`, `swelling`, `nausea`, `notes`, and `complete` as JSON, stripping markdown code fences if present.
+4. `_has_emergency_signal()` checks the user's message for urgent keywords (`chest pain`, `shortness of breath`, `cannot breathe`, `can't breathe`, `fainting`, `passed out`) and sets `escalate = True`.
+5. When `done` or `escalate` is `True`, `notify_doctor_symptoms()` sends an SMS/email summary to the configured doctor contacts. When `done` is `True`, `reset_chat_session()` clears the in-memory session.
 
-Without a key, `chatbot_service.py` follows the fixed question sequence. It asks for fatigue, pain, swelling, nausea, and notes, stores each answer, then notifies the doctor when complete.
+## Fallback behavior
 
-This fallback provides resilience but is not equivalent to a robust language model. Keyword/rating heuristics can misunderstand natural language and should be tested.
+Two fallback layers exist:
 
-## Reliability and privacy caveats
+1. **OpenRouter error fallback (`_fallback_followup`):** If the chat or JSON-extraction call fails or returns invalid JSON, `chat_engine.py` falls back to `_heuristic_extract()` (keyword matching + regex extraction of integers `1..10`) and `_next_question()` (asks for the next missing symptom rating or prompts on emergency keywords).
+2. **No-API-key state machine (`chatbot_service.py`):** When `OPENROUTER_API_KEY` is empty, `process_whatsapp_message()` uses `SymptomLog.chat_step` in PostgreSQL to step sequentially through `start` → `fatigue` → `pain` → `swelling` → `nausea` → `notes` → `done`, using `app/nlp/parser.py` for greetings, help keywords, and integer extraction.
 
-- The model conversation history is in memory; process restarts or multiple API processes may lose or split that context.
-- The API key must be supplied securely at runtime.
-- External AI output can be inaccurate or inconsistent; extracted values should be validated and not treated as clinical judgment.
-- The code has emergency-signal keyword checks, but this should not be represented as a clinically validated triage system.
-- Test using synthetic messages and a sandbox number, not real patient information.
+## Operational limitations
+
+- **In-memory model sessions:** `_SESSIONS` is stored in Python process memory. Restarting the API container or running multiple worker processes will lose or partition active LLM conversation history.
+- **Heuristic extraction:** The keyword-based fallback (`_heuristic_extract`) relies on explicit symptom keywords appearing in the same line as a `1–10` number and is less flexible than LLM extraction for conversational phrasing.
+- **Emergency keyword checks:** `_has_emergency_signal()` performs simple substring matching on a fixed list of phrases and is not a clinical triage engine.
